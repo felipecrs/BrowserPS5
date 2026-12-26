@@ -24,6 +24,7 @@ along with this program; see the file COPYING. If not, see
 gboolean browserps5_audio_src_register(void);
 
 static int inits, opens, closes;
+static unsigned open_now;  // a bit per port that is open
 static uint16_t next_sample;
 
 int32_t sceAudioInInit(void) {
@@ -39,13 +40,13 @@ int32_t sceAudioInOpen(int32_t user, int32_t type, int32_t index,
                        uint32_t frames, uint32_t rate, uint32_t param) {
   g_assert_true(user == 1 && type == 1 && index == 0 && frames == 256 &&
                 rate == 48000 && param == 0);
-  opens++;
-  return 7;
+  open_now |= 1u << opens;
+  return opens++;
 }
 
 int32_t sceAudioInInput(int32_t handle, void* samples) {
   uint16_t* s = samples;
-  g_assert_cmpint(handle, ==, 7);
+  g_assert_true(open_now & 1u << handle);
   g_usleep(G_USEC_PER_SEC * 256 / 48000);  // one block at a time, as the port
   for(int i = 0; i < 256; i++) {
     s[i] = next_sample++;
@@ -54,7 +55,8 @@ int32_t sceAudioInInput(int32_t handle, void* samples) {
 }
 
 int32_t sceAudioInClose(int32_t handle) {
-  g_assert_cmpint(handle, ==, 7);
+  g_assert_true(open_now & 1u << handle);
+  open_now &= ~(1u << handle);
   closes++;
   return 0;
 }
@@ -100,6 +102,32 @@ find_microphone(void) {
   gst_object_unref(monitor);
   g_assert_nonnull(mic);
   return mic;
+}
+
+// Two recordings at once (a page that asks twice): each closes its own port,
+// whichever stops first.
+static void
+overlap(GstDevice* mic, int first) {
+  GstElement* pipeline[2];
+
+  for(int i = 0; i < 2; i++) {
+    pipeline[i] = gst_pipeline_new(NULL);
+    GstElement* source = gst_device_create_element(mic, NULL);
+    GstElement* sink = gst_element_factory_make("fakesink", NULL);
+    gst_bin_add_many(GST_BIN(pipeline[i]), source, sink, NULL);
+    g_assert_true(gst_element_link(source, sink));
+    g_assert_cmpint(gst_element_set_state(pipeline[i], GST_STATE_PLAYING), !=,
+                    GST_STATE_CHANGE_FAILURE);
+    g_assert_cmpint(gst_element_get_state(pipeline[i], NULL, NULL,
+                                          5 * GST_SECOND), ==,
+                    GST_STATE_CHANGE_SUCCESS);
+  }
+  g_usleep(G_USEC_PER_SEC / 10);
+  gst_element_set_state(pipeline[first], GST_STATE_NULL);
+  g_usleep(G_USEC_PER_SEC / 10);
+  gst_element_set_state(pipeline[!first], GST_STATE_NULL);
+  gst_object_unref(pipeline[0]);
+  gst_object_unref(pipeline[1]);
 }
 
 static void
@@ -148,6 +176,14 @@ main(int argc, char** argv) {
     g_assert_cmpint(gaps, ==, 0);
     g_assert_cmpint(opens, ==, run);
     g_assert_cmpint(closes, ==, run);
+  }
+  for(int first = 0; first < 2; first++) {
+    overlap(mic, first);
+    g_print("two at once, stopping %d first: %d opens, %d closes\n", first,
+            opens, closes);
+    g_assert_cmpint(opens, ==, 4 + 2 * first);
+    g_assert_cmpint(closes, ==, opens);
+    g_assert_cmpuint(open_now, ==, 0);
   }
   gst_object_unref(mic);
   g_print("PASS\n");

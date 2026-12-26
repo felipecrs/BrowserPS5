@@ -48,22 +48,39 @@ int32_t sceUserServiceGetInitialUser(int32_t* user);
 GST_DEBUG_CATEGORY_STATIC(ps5_audio_src_debug);
 #define GST_CAT_DEFAULT ps5_audio_src_debug
 
-// The open port (handle + 1; 0 is none), closed by a crashing WebProcess
-// before it exits: an audio port left open has hung the console's sound.
-static int32_t open_port;
+// The open ports (handle + 1; 0 is free), closed by a crashing WebProcess
+// before it exits: an audio port left open has hung the console's sound. One
+// per recording: each getUserMedia() makes its own source.
+#define MAX_PORTS 8
+
+static int32_t open_ports[MAX_PORTS];
 
 #ifdef BROWSERPS5_CRASH_HOOK
 void browserps5_crash_hook(void (*hook)(void));
 
 // In a signal handler: no locks, no allocation.
 static void
-close_open_port(void) {
-  int32_t port = __atomic_exchange_n(&open_port, 0, __ATOMIC_ACQ_REL);
-  if(port) {
-    sceAudioInClose(port - 1);
+close_open_ports(void) {
+  for(int i = 0; i < MAX_PORTS; i++) {
+    int32_t port = __atomic_exchange_n(&open_ports[i], 0, __ATOMIC_ACQ_REL);
+    if(port) {
+      sceAudioInClose(port - 1);
+    }
   }
 }
 #endif
+
+// One entry of open_ports from a value to another: 0 to a port's, and back.
+static void
+port_note(int32_t from, int32_t to) {
+  for(int i = 0; i < MAX_PORTS; i++) {
+    int32_t expected = from;
+    if(__atomic_compare_exchange_n(&open_ports[i], &expected, to, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      return;
+    }
+  }
+}
 
 typedef struct {
   GstAudioSrc parent;
@@ -81,12 +98,6 @@ G_DEFINE_TYPE(Ps5AudioSrc, ps5_audio_src, GST_TYPE_AUDIO_SRC)
 
 static GstStaticPadTemplate src_template = GST_STATIC_PAD_TEMPLATE(
     "src", GST_PAD_SRC, GST_PAD_ALWAYS, GST_STATIC_CAPS(CAPS));
-
-static gboolean
-ps5_audio_src_open(GstAudioSrc* src) {
-  (void)src;
-  return TRUE;
-}
 
 static gboolean
 ps5_audio_src_prepare(GstAudioSrc* src, GstAudioRingBufferSpec* spec) {
@@ -112,9 +123,9 @@ ps5_audio_src_prepare(GstAudioSrc* src, GstAudioRingBufferSpec* spec) {
     return FALSE;
   }
 #ifdef BROWSERPS5_CRASH_HOOK
-  browserps5_crash_hook(close_open_port);
+  browserps5_crash_hook(close_open_ports);
 #endif
-  __atomic_store_n(&open_port, self->handle + 1, __ATOMIC_RELEASE);
+  port_note(0, self->handle + 1);
   self->left = 0;
   spec->segsize = BLOCK_BYTES;
   spec->segtotal = 16;  // 85 ms the reader may fall behind
@@ -125,17 +136,12 @@ ps5_audio_src_prepare(GstAudioSrc* src, GstAudioRingBufferSpec* spec) {
 static gboolean
 ps5_audio_src_unprepare(GstAudioSrc* src) {
   Ps5AudioSrc* self = (Ps5AudioSrc*)src;
-  if(__atomic_exchange_n(&open_port, 0, __ATOMIC_ACQ_REL)) {
+  if(self->handle >= 0) {
+    port_note(self->handle + 1, 0);
     int32_t ret = sceAudioInClose(self->handle);
     GST_INFO_OBJECT(src, "closed port %d: 0x%08x", self->handle, (unsigned)ret);
   }
   self->handle = -1;
-  return TRUE;
-}
-
-static gboolean
-ps5_audio_src_close(GstAudioSrc* src) {
-  (void)src;
   return TRUE;
 }
 
@@ -170,10 +176,8 @@ ps5_audio_src_class_init(Ps5AudioSrcClass* klass) {
   gst_element_class_add_static_pad_template(element, &src_template);
   gst_element_class_set_static_metadata(element, "PS5 microphone",
       "Source/Audio", "Captures through sceAudioIn", "BrowserPS5");
-  audio->open = ps5_audio_src_open;
   audio->prepare = ps5_audio_src_prepare;
   audio->unprepare = ps5_audio_src_unprepare;
-  audio->close = ps5_audio_src_close;
   audio->read = ps5_audio_src_read;
 }
 
