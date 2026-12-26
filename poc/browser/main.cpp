@@ -123,6 +123,7 @@ along with this program; see the file COPYING. If not, see
 #include <WebKit/WKOpenPanelParametersRef.h>
 #include <WebKit/WKOpenPanelResultListener.h>
 #include <WebKit/WKPageUIClient.h>
+#include <WebKit/WKUserMediaPermissionRequest.h>  // a page's microphone (decideMicPermission)
 #endif
 #ifdef ENGINE_PLUS
 #include <WebKit/WKPagePrivate.h>
@@ -21236,6 +21237,7 @@ static struct {
 
 #ifdef APP_RN
 static void notify_permission_done(WKTypeRef request, bool ok);
+static void mic_permission_done(WKTypeRef request, bool ok);
 #endif
 
 static void
@@ -21243,6 +21245,10 @@ ask_answer(int kind, WKTypeRef listener, bool ok, const char* text) {
 #ifdef APP_RN
   if(kind == 4) {
     notify_permission_done(listener, ok);
+    return;
+  }
+  if(kind == 5) {
+    mic_permission_done(listener, ok);
     return;
   }
 #endif
@@ -21299,15 +21305,15 @@ ask_native_show(int kind, const char* host, const char* text, const char* value)
   char title[320];
   ask_box_t box = {};
 
-  if(kind == 4) {  // a permission: the site's name alone, and what each button does
+  if(kind >= 4) {  // a permission: the site's name alone, and what each button does
     snprintf(title, sizeof(title), "%s", host);
   } else if(host && *host) {
     snprintf(title, sizeof(title), lang_en() ? LM("%s says") : "%s diz", host);
   } else {
     snprintf(title, sizeof(title), "%s", lang_en() ? LM("This page says") : "Esta página diz");
   }
-  const char* const yes = kind != 4 ? "OK" : lang_en() ? LM("Allow") : "Permitir";
-  const char* const no = kind == 1 ? 0 : kind == 4 ? (lang_en() ? LM("Block") : "Bloquear") : lang_en() ? LM("Cancel") : "Cancelar";
+  const char* const yes = kind < 4 ? "OK" : lang_en() ? LM("Allow") : "Permitir";
+  const char* const no = kind == 1 ? 0 : kind >= 4 ? (lang_en() ? LM("Block") : "Bloquear") : lang_en() ? LM("Cancel") : "Cancelar";
   if(ask_box_draw(&box, "/data/homebrew/" TITLE_ID "/fonts", title, text, kind == 3 ? value : 0, yes, no, app.accent)) {
     POC_LOG("ask: the window could not be drawn (no font?)");
     return false;
@@ -21719,6 +21725,44 @@ notify_native_install(WKContextRef context) {
     WKNotificationManagerSetProvider(notify_manager, &provider.base);
   }
 }
+
+// A page calls getUserMedia() for the microphone. WebKit keeps the answer while the page stays.
+static void
+mic_permission_done(WKTypeRef request, bool ok) {
+  WKUserMediaPermissionRequestRef r = (WKUserMediaPermissionRequestRef)request;
+  WKArrayRef mics = WKUserMediaPermissionRequestAudioDeviceUIDs(r);
+  if(ok && WKArrayGetSize(mics)) {
+    WKStringRef camera = string("");
+    WKUserMediaPermissionRequestAllow(r, (WKStringRef)WKArrayGetItemAtIndex(mics, 0), camera);
+    WKRelease(camera);
+  } else {
+    WKUserMediaPermissionRequestDeny(r, ok ? kWKNoCaptureDevices : kWKPermissionDenied);
+  }
+  WKRelease(mics);
+  POC_LOG("mic: %s by the user", ok ? "allowed" : "blocked");
+}
+
+static void
+decideMicPermission(WKPageRef p, WKFrameRef, WKSecurityOriginRef origin, WKSecurityOriginRef,
+                    WKUserMediaPermissionRequestRef request, const void*) {
+  char name[192], host[256];
+
+  take_string(WKSecurityOriginCopyToString(origin), name, sizeof(name));
+  // The microphone alone (no camera, no screen), of the page in front, with no other window open.
+  if(!WKUserMediaPermissionRequestRequiresMicrophoneCapture(request)
+     || WKUserMediaPermissionRequestRequiresCameraCapture(request)
+     || WKUserMediaPermissionRequestRequiresDisplayCapture(request)
+     || p != page(PAGE) || ask.kind || app.dialog_open || app.keys_open || pause_state.away
+     || !ask_native_show(5, url_host(name, host, sizeof(host)),
+                         lang_en() ? LM("This site wants to use the microphone.") : "Este site quer usar o microfone.", 0)) {
+    WKUserMediaPermissionRequestDeny(request, kWKPermissionDenied);
+    POC_LOG("mic: %s asked: refused (not the microphone alone, or no window now)", name);
+    return;
+  }
+  ask.kind = 5;
+  ask.listener = WKRetain(request);
+  POC_LOG("mic: %s asks to use the microphone: the app's window", name);
+}
 #endif
 
 // What the dialog's ask mode sent. True if the command was one of its.
@@ -21761,6 +21805,7 @@ upload_client_install(WKPageRef p) {
   }
 #ifdef APP_RN
   client.decidePolicyForNotificationPermissionRequest = decideNotificationPermission;
+  client.decidePolicyForUserMediaPermissionRequest = decideMicPermission;
 #endif
   WKPageSetPageUIClient(p, &client.base);
 }
@@ -22603,6 +22648,9 @@ main(void) {
   // 2026-11-10 21:50: the pages' and their workers' console messages into
   // the log (WhatsApp Web's workers stopped answering, with no error event).
   WKPreferencesSetLogsPageMessagesToSystemConsoleEnabled(page_preferences, true);
+#endif
+#ifdef APP_RN
+  WKPreferencesSetMediaDevicesEnabled(page_preferences, true);  // navigator.mediaDevices, for the microphone
 #endif
   page_content = WKUserContentControllerCreate();
 #ifdef ENGINE_PLUS
