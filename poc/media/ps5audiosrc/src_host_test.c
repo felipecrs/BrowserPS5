@@ -26,6 +26,12 @@ gboolean browserps5_audio_src_register(void);
 static int inits, opens, closes;
 static unsigned open_now;  // a bit per port that is open
 static uint16_t next_sample;
+static gboolean crashed;  // the ports are being closed under the sources
+static void (*crash_hook)(void);
+
+void browserps5_crash_hook(void (*hook)(void)) {
+  crash_hook = hook;
+}
 
 int32_t sceAudioInInit(void) {
   return inits++ ? (int32_t)0x8026000e : 0;  // as the console: done already
@@ -46,6 +52,9 @@ int32_t sceAudioInOpen(int32_t user, int32_t type, int32_t index,
 
 int32_t sceAudioInInput(int32_t handle, void* samples) {
   uint16_t* s = samples;
+  if(crashed) {
+    return -1;
+  }
   g_assert_true(open_now & 1u << handle);
   g_usleep(G_USEC_PER_SEC * 256 / 48000);  // one block at a time, as the port
   for(int i = 0; i < 256; i++) {
@@ -130,6 +139,27 @@ overlap(GstDevice* mic, int first) {
   gst_object_unref(pipeline[1]);
 }
 
+// A crashing WebProcess: the hook closes every port that is still open.
+static void
+crash(GstDevice* mic) {
+  for(int i = 0; i < 2; i++) {
+    GstElement* pipeline = gst_pipeline_new(NULL);
+    GstElement* source = gst_device_create_element(mic, NULL);
+    GstElement* sink = gst_element_factory_make("fakesink", NULL);
+    gst_bin_add_many(GST_BIN(pipeline), source, sink, NULL);
+    g_assert_true(gst_element_link(source, sink));
+    gst_element_set_state(pipeline, GST_STATE_PLAYING);
+    g_assert_cmpint(gst_element_get_state(pipeline, NULL, NULL,
+                                          5 * GST_SECOND), ==,
+                    GST_STATE_CHANGE_SUCCESS);
+  }
+  g_assert_nonnull(crash_hook);
+  g_assert_cmpuint(open_now, !=, 0);
+  crashed = TRUE;
+  crash_hook();
+  g_assert_cmpuint(open_now, ==, 0);  // and the process ends here, as a crashed one
+}
+
 static void
 record(GstDevice* mic) {
   GstElement* pipeline = gst_pipeline_new(NULL);
@@ -185,7 +215,8 @@ main(int argc, char** argv) {
     g_assert_cmpint(closes, ==, opens);
     g_assert_cmpuint(open_now, ==, 0);
   }
-  gst_object_unref(mic);
+  crash(mic);
+  g_print("crash with two open: all closed\n");
   g_print("PASS\n");
   return 0;
 }

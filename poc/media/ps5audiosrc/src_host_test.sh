@@ -10,7 +10,7 @@ out=$(mktemp -d)
 trap 'rm -rf -- "$out"' EXIT
 
 # shellcheck disable=SC2046 # one word per flag
-gcc -std=gnu11 -O2 -Wall -Werror -o "$out/src_host_test" \
+gcc -std=gnu11 -O2 -Wall -Werror -DBROWSERPS5_CRASH_HOOK -o "$out/src_host_test" \
     "$here/src_host_test.c" "$here/ps5audiosrc.c" \
     $(pkg-config --cflags --libs gstreamer-audio-1.0)
 

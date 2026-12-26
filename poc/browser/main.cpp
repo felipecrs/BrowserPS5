@@ -21334,6 +21334,7 @@ ask_native_show(int kind, const char* host, const char* text, const char* value)
     POC_LOG("ask: the window could not be drawn (no font?)");
     return false;
   }
+  game_set(false);  // a page that has the controller would leave the window with no buttons to answer it
   pthread_mutex_lock(&app.lock);
   free(ask_native.box.pixels);
   ask_native.box = box;
